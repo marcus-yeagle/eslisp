@@ -5,7 +5,7 @@ differently, but call them the same way as normal functions.  They can execute
 whatever logic you want, and their return values become program code at the
 point where they're called.
 
-<!-- !test program ./bin/eslc | head -c -1 -->
+<!-- !test program ./bin/eslc | node -e 'var b=require("fs").readFileSync(0);process.stdout.write(b[b.length-1]===10?b.subarray(0,-1):b)' -->
 
 ## The basics
 

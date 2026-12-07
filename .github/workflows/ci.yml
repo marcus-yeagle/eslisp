@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node-version: ['20', '22', '24']
+        include:
+          - os: macos-latest
+            node-version: '24'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install dependencies
+        env:
+          PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: 'true'
+        run: npm install
+
+      - name: Build with make
+        run: make clean && make all
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Run README tests
+        run: npm run test-readme
+
+      - name: Run docs tests
+        run: npm run test-docs
+
+      - name: Run browser tests
+        if: runner.os == 'Linux'
+        run: |
+          CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium || true)"
+          if [ -z "$CHROME_PATH" ]; then
+            echo "::error::No Chrome or Chromium executable found (checked: google-chrome, google-chrome-stable, chromium-browser, chromium)"
+            exit 1
+          fi
+          echo "Using browser executable: $CHROME_PATH"
+          PUPPETEER_EXECUTABLE_PATH="$CHROME_PATH" npm run test-browser
