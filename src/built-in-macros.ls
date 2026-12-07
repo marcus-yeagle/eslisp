@@ -486,12 +486,13 @@ contents =
         # relative paths relative to that file.  This makes macro `require`s
         # with relative paths work as expected.
         | env.filename =>
-          p = path.resolve that
+          p = if typeof path?resolve is \function then path.resolve env.filename else env.filename
           [ p, p ]
         # If we are compiling without a filename (that is, code from stdin or
         # interactively in a REPL), have `require` resolve relative to the
         # current working directory.
-        | otherwise => [ process.cwd!, null ]
+        | typeof process?cwd is \function => [ process.cwd!, null ]
+        | otherwise => [ null, null ]
 
       # If attempting to construct a new `Module` fails (such as in a web
       # browser, where the `Module` module doesn't exist, and "require-ing a

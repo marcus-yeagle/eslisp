@@ -9,14 +9,21 @@ consume-map = (map, action) ->>
     # should just be whatever's in `node_modules/source-map/lib/mappings.wasm`.
     SourceMapConsumer.initialize { "lib/mappings.wasm": "mappings.wasm" }
   await SourceMapConsumer.with map, null, action
-{ spawn, spawn-sync } = require \child_process
-{ unique } = require \prelude-ls
-require! <[ tape fs uuid rimraf path ]>
-concat = require \concat-stream
-
-tmp = | running-in-browser => undefined
-      | otherwise          => require \tmp
+tape = require \./test-harness
 esl = require \./lib/index.js
+
+var spawn, spawn-sync, exec-sync, fs, path, crypto, os, concat
+var mk-tmp-dir, rm-dir-sync, mk-tmp-file
+if not running-in-browser
+  { spawn, spawn-sync, exec-sync } = require \child_process
+  require! <[ fs path crypto os ]>
+  concat = require \concat-stream
+  mk-tmp-dir = -> fs.mkdtemp-sync path.join os.tmpdir!, \eslisp-test-
+  rm-dir-sync = (dir) -> fs.rm-sync dir, { +recursive, +force }
+  mk-tmp-file = (ext = "") ->
+    dir = mk-tmp-dir!
+    name = path.join dir, "test#ext"
+    { name, cleanup: -> rm-dir-sync dir }
 
 # Some helper functions
 test = (name, test-func) ->
@@ -957,46 +964,40 @@ test "macro returning atom with empty or null name fails" ->
 if not running-in-browser
   test "require in macros is relative to the eslisp file" ->
 
-    { exec-sync } = require \child_process
-
-    { name : root-dir, fd } = tmp.dir-sync!
-
-    # Create simple module in the root to import as a macro
-    module-basename = "#{uuid.v4!}.js"
-    module-path = path.join root-dir, module-basename
-    module-fd = fs.open-sync module-path, \a+
-    fs.write-sync module-fd, '''
-      module.exports = function() {
-        return this.string("BOOM SHAKALAKA")
-      }
-      '''
-
-    # Create an eslisp file in the root that requires the root directory module
-    # as a macro
-    main-basename = "#{uuid.v4!}.js"
-    main-path = path.join root-dir, main-basename
-    main-fd = fs.open-sync main-path, \a+
-    fs.write-sync main-fd, """
-      (macro (object x (require "./#module-basename")))
-      (x)
-      """
-    # Create a subdirectory
-    subdir-basename = "subdir"
-    subdir-path = path.join root-dir, subdir-basename
-    fs.mkdir-sync subdir-path
-
-    # Create an eslisp file in the sub-directory that requires the module in the
-    # root directory (its parent directory) as a macro
-    main2-basename = "#{uuid.v4!}.js"
-    main2-path = path.join subdir-path, main2-basename
-    main2-fd = fs.open-sync main2-path, \a+
-    fs.write-sync main2-fd, """
-      (macro (object x (require "../#module-basename")))
-      (x)
-      """
-
-    eslc-path = path.join process.cwd!, "bin/eslc"
+    root-dir = mk-tmp-dir!
     try
+      # Create simple module in the root to import as a macro
+      module-basename = "#{crypto.random-UUID!}.js"
+      module-path = path.join root-dir, module-basename
+      fs.write-file-sync module-path, '''
+        module.exports = function() {
+          return this.string("BOOM SHAKALAKA")
+        }
+        '''
+
+      # Create an eslisp file in the root that requires the root directory module
+      # as a macro
+      main-basename = "#{crypto.random-UUID!}.js"
+      main-path = path.join root-dir, main-basename
+      fs.write-file-sync main-path, """
+        (macro (object x (require "./#module-basename")))
+        (x)
+        """
+      # Create a subdirectory
+      subdir-basename = "subdir"
+      subdir-path = path.join root-dir, subdir-basename
+      fs.mkdir-sync subdir-path
+
+      # Create an eslisp file in the sub-directory that requires the module in the
+      # root directory (its parent directory) as a macro
+      main2-basename = "#{crypto.random-UUID!}.js"
+      main2-path = path.join subdir-path, main2-basename
+      fs.write-file-sync main2-path, """
+        (macro (object x (require "../#module-basename")))
+        (x)
+        """
+
+      eslc-path = path.join process.cwd!, "bin/eslc"
       # Call the eslisp compiler with current working directory set to the root
       # directory, with both eslisp files in turn, and expect neither to error.
       exec-sync "#eslc-path #main-basename", cwd : root-dir
@@ -1006,14 +1007,14 @@ if not running-in-browser
       # This second one will only succeed if `require` within macros works
       # relative to the eslisp file being compiled.
     finally
-      e <~ rimraf root-dir
-      @equals e, null
+      rm-dir-sync root-dir
+      @not-ok (fs.exists-sync root-dir), "Temporary directory removed"
 
   test "macros can be required from node_modules relative to root directory" ->
 
     # Create dummy temporary package
 
-    module-name = "test-#{uuid.v4!}"
+    module-name = "test-#{crypto.random-UUID!}"
     dir = "./node_modules/#module-name"
     try
       fs.mkdir-sync dir
@@ -1037,33 +1038,34 @@ if not running-in-browser
         """
         ..`@equals` ""
     finally
-      rimraf.sync dir
+      rm-dir-sync dir
 
   test "macros required from separate modules can access complation env" ->
 
     # To set up, create a temporary file with the appropriate macro contents
-    { name, fd } = tmp.file-sync!
-    fs.write-sync fd, """
-      module.exports = function() {
-        // Return two statements: a string and a generated symbol
-        return [
-          this.atom("ok"),
-          this.atom("ok2")
-        ];
-      };
-      """
+    { name, cleanup } = mk-tmp-file!
+    try
+      fs.write-file-sync name, """
+        module.exports = function() {
+          // Return two statements: a string and a generated symbol
+          return [
+            this.atom("ok"),
+            this.atom("ok2")
+          ];
+        };
+        """
 
-    code = esl """
-      (macro (object x (require "#name")))
-      (x)
-      """
+      code = esl """
+        (macro (object x (require "#name")))
+        (x)
+        """
 
-    code.split "\n"
-      ..length `@equals` 2
-      ..0 `@equals` "ok;"
-      ..1 `@equals` "ok2;"
-
-    fs.unlink-sync name # clean up
+      code.split "\n"
+        ..length `@equals` 2
+        ..0 `@equals` "ok;"
+        ..1 `@equals` "ok2;"
+    finally
+      cleanup!
 
 test "macro function can be returned from IIFE" ->
   # IIFE = immediately-invoked function expression
@@ -1228,51 +1230,54 @@ test "macro can handle new-ish JS features like ClassDeclaration" ->
 
 if not running-in-browser
   test "macroRequire can load a macro from .esl file" ->
-    { name, fd } = tmp.file-sync postfix: \.esl
-    fs.write-sync fd, '''
-    (= (. module exports) (lambda (x) (return `(hiFromOtherFile ,x))))
-    '''
-    esl """
-      (macroRequire test "#name")
-      (test asd)
-      """
-        ..`@equals` "hiFromOtherFile(asd);"
-
-    fs.unlink-sync name # clean up
+    { name, cleanup } = mk-tmp-file \.esl
+    try
+      fs.write-file-sync name, '''
+      (= (. module exports) (lambda (x) (return `(hiFromOtherFile ,x))))
+      '''
+      esl """
+        (macroRequire test "#name")
+        (test asd)
+        """
+          ..`@equals` "hiFromOtherFile(asd);"
+    finally
+      cleanup!
 
   test "macroRequire can load macros from .esl file (as object)" ->
-    { name, fd } = tmp.file-sync postfix: \.esl
-    fs.write-sync fd, '''
-    (= (. module exports)
-       (object a (lambda (x) (return 'a))
-               b (lambda (x) (return 'b))))
-    '''
-    esl """
-      (macroRequire "#name")
-      (a)
-      (b)
-      """
-        ..`@equals` "a;\nb;"
-
-    fs.unlink-sync name # clean up
+    { name, cleanup } = mk-tmp-file \.esl
+    try
+      fs.write-file-sync name, '''
+      (= (. module exports)
+         (object a (lambda (x) (return 'a))
+                 b (lambda (x) (return 'b))))
+      '''
+      esl """
+        (macroRequire "#name")
+        (a)
+        (b)
+        """
+          ..`@equals` "a;\nb;"
+    finally
+      cleanup!
 
   test "macroRequire can load a macro from .js file outputting estree" ->
-    { name, fd } = tmp.file-sync postfix: \.js
-    fs.write-sync fd, '''
-    module.exports = function () {
-      return { type: "Identifier", name: "hiFromOtherFile" }
-    }
-    '''
-    esl """
-      (macroRequire test "#name")
-      (test asd)
-      """
-        ..`@equals` "hiFromOtherFile;"
-
-    fs.unlink-sync name # clean up
+    { name, cleanup } = mk-tmp-file \.js
+    try
+      fs.write-file-sync name, '''
+      module.exports = function () {
+        return { type: "Identifier", name: "hiFromOtherFile" }
+      }
+      '''
+      esl """
+        (macroRequire test "#name")
+        (test asd)
+        """
+          ..`@equals` "hiFromOtherFile;"
+    finally
+      cleanup!
 
   test "macroRequire 1-arg object import does not clobber undefined or pollute macroTable" ->
-    { name } = tmp.file-sync postfix: \.esl
+    { name, cleanup } = mk-tmp-file \.esl
     try
       fs.write-file-sync name, '''
       (= (. module exports)
@@ -1298,10 +1303,10 @@ if not running-in-browser
         """
         ..`@equals` "true;\nfalse;"
     finally
-      fs.unlink-sync name
+      cleanup!
 
   test "macroRequire resolves paths relative to env.filename, cwd fallback, and absolute paths" ->
-    { name : root-dir } = tmp.dir-sync!
+    root-dir = mk-tmp-dir!
     try
       sub-dir = path.join root-dir, "sub"
       fs.mkdir-sync sub-dir
@@ -1351,10 +1356,10 @@ if not running-in-browser
         """, filename : entry-file
         ..`@equals` "'fromAbs';"
     finally
-      rimraf.sync root-dir
+      rm-dir-sync root-dir
 
   test "macroRequire propagates filename to nested .esl macros and sets module.paths" ->
-    { name : root-dir } = tmp.dir-sync!
+    root-dir = mk-tmp-dir!
     try
       sub-dir = path.join root-dir, "sub"
       fs.mkdir-sync sub-dir
@@ -1389,7 +1394,7 @@ if not running-in-browser
         ''', filename : entry-file
       (eval paths-out) `@equals` (path.join (path.resolve sub-dir), "node_modules")
     finally
-      rimraf.sync root-dir
+      rm-dir-sync root-dir
 else
   test "macroRequire throws clear error in browser environment" ->
     (-> esl '(macroRequire "./x.esl")')
@@ -1609,6 +1614,696 @@ test-async "macro return source map (across multiple lines)" ->>
       ..column `@equals` 0
       ..name `@equals` \b
 
+##
+## ES6+ macros
+##
+
+compile-estree = (...nodes) ->
+  esl "", transform-macros : [ -> nodes ]
+
+id = (name) -> { type: \Identifier, name }
+lit = (value) -> { type: \Literal, value }
+
+test "ES6+ ArrowFunctionExpression (top-level, nested, block body, async)" ->
+  arrow-macro = '''
+    (macro arrow (lambda (params body)
+      (var paramNodes ((. (. params values) map) (lambda (p) (return ((. this compile) p))) this))
+      (var bodyNode ((. this compile) body))
+      (return (object
+        "type" "ArrowFunctionExpression"
+        "params" paramNodes
+        "body" bodyNode
+        "expression" (!== (. bodyNode type) "BlockStatement")))))
+    '''
+
+  # Top-level expression body (statementified)
+  esl "#arrow-macro\n(arrow (x) (+ x 1))"
+    ..`@equals` "x => x + 1;"
+
+  # Inside var, assignment, call, and return
+  esl """
+    #arrow-macro
+    (var f (arrow (a b) (+ a b)))
+    (= g (arrow (x) x))
+    (map (arrow (x) (+ x 1)))
+    (function make () (return (arrow () 42)))
+    """
+    ..`@equals` "var f = (a, b) => a + b;\ng = x => x;\nmap(x => x + 1);\nfunction make() {\n    return () => 42;\n}"
+
+  # Block body with return (verifies inFunc context for arrows)
+  esl "#arrow-macro\n(arrow (x) (block (return x)))"
+    ..`@equals` "x => {\n    return x;\n};"
+
+  # Async arrow with await in block body
+  async-arrow =
+    type: \ArrowFunctionExpression
+    async: true
+    params: [ id \x ]
+    body:
+      type: \BlockStatement
+      body: [
+        type: \ReturnStatement
+        argument:
+          type: \AwaitExpression
+          argument: id \x
+      ]
+    expression: false
+  (compile-estree async-arrow) `@equals` "async x => {\n    return await x;\n};"
+
+test "ES6+ let/const and destructuring in declarations, assignments, params, and catch" ->
+  const-obj =
+    type: \VariableDeclaration
+    kind: \const
+    declarations: [
+      type: \VariableDeclarator
+      id:
+        type: \ObjectPattern
+        properties: [
+          * type: \Property
+            key: id \a
+            value: id \a
+            kind: \init
+            shorthand: true
+            computed: false
+            method: false
+          * type: \Property
+            key: id \b
+            value: { type: \AssignmentPattern, left: id(\b), right: lit(2) }
+            kind: \init
+            shorthand: true
+            computed: false
+            method: false
+          * type: \RestElement
+            argument: id \rest
+        ]
+      init: id \obj
+    ]
+
+  let-arr =
+    type: \VariableDeclaration
+    kind: \let
+    declarations: [
+      type: \VariableDeclarator
+      id:
+        type: \ArrayPattern
+        elements: [ id(\first), null, { type: \RestElement, argument: id \tail } ]
+      init: id \arr
+    ]
+
+  (compile-estree const-obj, let-arr)
+    ..`@equals` "const {a, b = 2, ...rest} = obj;\nlet [first, , ...tail] = arr;"
+
+  destr-assign-arr =
+    type: \AssignmentExpression
+    operator: \=
+    left: { type: \ArrayPattern, elements: [ id(\x), id(\y) ] }
+    right: id \pair
+
+  destr-assign-obj =
+    type: \AssignmentExpression
+    operator: \=
+    left:
+      type: \ObjectPattern
+      properties: [
+        * type: \Property, key: id(\a), value: id(\a), kind: \init, shorthand: true, computed: false, method: false
+        * type: \Property, key: id(\b), value: id(\b), kind: \init, shorthand: true, computed: false, method: false
+      ]
+    right: id \obj
+
+  (compile-estree destr-assign-arr, destr-assign-obj)
+    ..`@equals` "[x, y] = pair;\n({a, b} = obj);"
+
+  fn-params =
+    type: \FunctionDeclaration
+    id: id \fn
+    params: [
+      * type: \ObjectPattern
+        properties: [
+          type: \Property, key: id(\x), value: id(\x), kind: \init, shorthand: true, computed: false, method: false
+        ]
+      * type: \AssignmentPattern
+        left: id \y
+        right: lit 10
+      * type: \RestElement
+        argument: id \zs
+    ]
+    body: { type: \BlockStatement, body: [] }
+
+  (compile-estree fn-params)
+    ..`@equals` "function fn({x}, y = 10, ...zs) {\n}"
+
+  catch-destr =
+    type: \TryStatement
+    block: { type: \BlockStatement, body: [] }
+    handler:
+      type: \CatchClause
+      param:
+        type: \ObjectPattern
+        properties: [
+          type: \Property, key: id(\message), value: id(\message), kind: \init, shorthand: true, computed: false, method: false
+        ]
+      body: { type: \BlockStatement, body: [] }
+    finalizer: null
+
+  catch-opt =
+    type: \TryStatement
+    block: { type: \BlockStatement, body: [] }
+    handler:
+      type: \CatchClause
+      param: null
+      body: { type: \BlockStatement, body: [] }
+    finalizer: null
+
+  (compile-estree catch-destr, catch-opt)
+    ..`@equals` "try {\n} catch ({message}) {\n}\ntry {\n} catch {\n}"
+
+test "ES6+ SpreadElement and enhanced ObjectExpression properties" ->
+  arr-spread =
+    type: \ArrayExpression
+    elements: [ lit(1), { type: \SpreadElement, argument: id \xs } ]
+
+  call-spread =
+    type: \CallExpression
+    callee: id \f
+    'arguments': [ { type: \SpreadElement, argument: id \args } ]
+
+  new-spread =
+    type: \NewExpression
+    callee: id \C
+    'arguments': [ { type: \SpreadElement, argument: id \args } ]
+
+  obj-enhanced =
+    type: \ObjectExpression
+    properties: [
+      * type: \Property
+        key: id \a
+        value: id \a
+        kind: \init
+        shorthand: true
+        computed: false
+        method: false
+      * type: \Property
+        key: id \k
+        value: lit 1
+        kind: \init
+        shorthand: false
+        computed: true
+        method: false
+      * type: \Property
+        key: id \m
+        value:
+          type: \FunctionExpression
+          id: null
+          params: []
+          body:
+            type: \BlockStatement
+            body: [ { type: \ReturnStatement, argument: lit 2 } ]
+        kind: \init
+        shorthand: false
+        computed: false
+        method: true
+      * type: \SpreadElement
+        argument: id \other
+    ]
+
+  (compile-estree arr-spread, call-spread, new-spread, obj-enhanced)
+    ..`@equals` "[\n    1,\n    ...xs\n];\nf(...args);\nnew C(...args);\n({\n    a,\n    [k]: 1,\n    m() {\n        return 2;\n    },\n    ...other\n});"
+
+test "ES6+ TemplateLiteral and TaggedTemplateExpression (top-level and nested)" ->
+  tpl =
+    type: \TemplateLiteral
+    quasis: [
+      * type: \TemplateElement, value: { raw: 'hi ', cooked: 'hi ' }, tail: false
+      * type: \TemplateElement, value: { raw: '!', cooked: '!' }, tail: true
+    ]
+    expressions: [ id \name ]
+
+  tagged =
+    type: \TaggedTemplateExpression
+    tag: id \tag
+    quasi:
+      type: \TemplateLiteral
+      quasis: [
+        * type: \TemplateElement, value: { raw: 'a=', cooked: 'a=' }, tail: false
+        * type: \TemplateElement, value: { raw: '', cooked: '' }, tail: true
+      ]
+      expressions: [ id \a ]
+
+  (compile-estree tpl, tagged)
+    ..`@equals` "`hi ${ name }!`;\ntag`a=${ a }`;"
+
+  esl '''
+    (macro tpl (lambda (expr)
+      (return (object
+        "type" "TemplateLiteral"
+        "quasis" (array
+          (object "type" "TemplateElement" "value" (object "raw" "x=" "cooked" "x=") "tail" false)
+          (object "type" "TemplateElement" "value" (object "raw" "" "cooked" "") "tail" true))
+        "expressions" (array ((. this compile) expr))))))
+    (macro html (lambda ()
+      (return (object
+        "type" "TaggedTemplateExpression"
+        "tag" (object "type" "Identifier" "name" "html")
+        "quasi" (object
+          "type" "TemplateLiteral"
+          "quasis" (array (object "type" "TemplateElement" "value" (object "raw" "<p>" "cooked" "<p>") "tail" true))
+          "expressions" (array))))))
+    (var s (tpl x))
+    (var t (html))
+    '''
+    ..`@equals` "var s = `x=${ x }`;\nvar t = html`<p>`;"
+
+test "ES6+ ClassDeclaration and ClassExpression with MethodDefinition and Super" ->
+  dog-class =
+    type: \ClassDeclaration
+    id: id \Dog
+    super-class: id \Animal
+    body:
+      type: \ClassBody
+      body: [
+        * type: \MethodDefinition
+          key: id \constructor
+          value:
+            type: \FunctionExpression
+            id: null
+            params: [ id \n ]
+            body:
+              type: \BlockStatement
+              body: [
+                type: \ExpressionStatement
+                expression:
+                  type: \CallExpression
+                  callee: { type: \Super }
+                  'arguments': [ id \n ]
+              ]
+          kind: \constructor
+          computed: false
+          'static': false
+        * type: \MethodDefinition
+          key: id \speak
+          value:
+            type: \FunctionExpression
+            id: null
+            params: []
+            body:
+              type: \BlockStatement
+              body: [
+                type: \ReturnStatement
+                argument:
+                  type: \CallExpression
+                  callee:
+                    type: \MemberExpression
+                    object: { type: \Super }
+                    property: id \speak
+                    computed: false
+                  'arguments': []
+              ]
+          kind: \method
+          computed: false
+          'static': false
+        * type: \MethodDefinition
+          key: id \id
+          value:
+            type: \FunctionExpression
+            id: null
+            params: []
+            body:
+              type: \BlockStatement
+              body: [ { type: \ReturnStatement, argument: lit 1 } ]
+          kind: \method
+          computed: false
+          'static': true
+      ]
+
+  anon-class-expr =
+    type: \ClassExpression
+    id: null
+    super-class: null
+    body: { type: \ClassBody, body: [] }
+
+  (compile-estree dog-class, anon-class-expr)
+    ..`@equals` "class Dog extends Animal {\n    constructor(n) {\n        super(n);\n    }\n    speak() {\n        return super.speak();\n    }\n    static id() {\n        return 1;\n    }\n}\n(class {\n});"
+
+  # ClassDeclaration in block and ClassExpression in var
+  esl '''
+    (macro clsDecl (lambda (name)
+      (return (object
+        "type" "ClassDeclaration"
+        "id" ((. this compile) name)
+        "superClass" null
+        "body" (object "type" "ClassBody" "body" (array))))))
+    (macro clsExpr (lambda ()
+      (return (object
+        "type" "ClassExpression"
+        "id" null
+        "superClass" null
+        "body" (object "type" "ClassBody" "body" (array))))))
+    (block (clsDecl B))
+    (var C (clsExpr))
+    '''
+    ..`@equals` "{\n    class B {\n    }\n}\nvar C = class {\n};"
+
+test "ES6+ ForOfStatement (for-of, for-await-of, break/continue, blocks and if)" ->
+  for-of =
+    type: \ForOfStatement
+    'await': false
+    left:
+      type: \VariableDeclaration
+      kind: \const
+      declarations: [ { type: \VariableDeclarator, id: id(\x), init: null } ]
+    right: id \xs
+    body: { type: \BlockStatement, body: [ { type: \BreakStatement, label: null } ] }
+
+  for-await-of =
+    type: \ForOfStatement
+    'await': true
+    left:
+      type: \VariableDeclaration
+      kind: \const
+      declarations: [ { type: \VariableDeclarator, id: id(\y), init: null } ]
+    right: id \ys
+    body: { type: \BlockStatement, body: [ { type: \ContinueStatement, label: null } ] }
+
+  (compile-estree for-of, for-await-of)
+    ..`@equals` "for (const x of xs) {\n    break;\n}\nfor await (const y of ys) {\n    continue;\n}"
+
+  esl '''
+    (macro forOf (lambda (kind name iter body)
+      (return (object
+        "type" "ForOfStatement"
+        "await" false
+        "left" (object
+          "type" "VariableDeclaration"
+          "kind" (. kind value)
+          "declarations" (array (object "type" "VariableDeclarator" "id" ((. this compile) name) "init" null)))
+        "right" ((. this compile) iter)
+        "body" ((. this compile) body)))))
+    (block (forOf let x xs (block (f x))))
+    (if ok (forOf const x xs (block)))
+    '''
+    ..`@equals` "{\n    for (let x of xs) {\n        f(x);\n    }\n}\nif (ok)\n    for (const x of xs) {\n    }"
+
+test "ES6+ async/AwaitExpression and generator/YieldExpression (top-level and blocks)" ->
+  top-await =
+    type: \AwaitExpression
+    argument: id \p
+
+  async-fn =
+    type: \FunctionDeclaration
+    id: id \run
+    async: true
+    generator: false
+    params: []
+    body:
+      type: \BlockStatement
+      body: [
+        type: \ReturnStatement
+        argument: { type: \AwaitExpression, argument: id \p }
+      ]
+
+  top-yield-empty =
+    type: \YieldExpression
+    argument: null
+    delegate: false
+
+  top-yield-val =
+    type: \YieldExpression
+    argument: lit 1
+    delegate: false
+
+  gen-fn =
+    type: \FunctionDeclaration
+    id: id \gen
+    generator: true
+    async: false
+    params: []
+    body:
+      type: \BlockStatement
+      body: [
+        * type: \ExpressionStatement
+          expression: { type: \YieldExpression, argument: lit(1), delegate: false }
+        * type: \ExpressionStatement
+          expression: { type: \YieldExpression, argument: id(\more), delegate: true }
+      ]
+
+  (compile-estree top-await, async-fn, top-yield-empty, top-yield-val, gen-fn)
+    ..`@equals` "await p;\nasync function run() {\n    return await p;\n}\nyield;\nyield 1;\nfunction* gen() {\n    yield 1;\n    yield* more;\n}"
+
+test "ES6+ module declarations and dynamic ImportExpression" ->
+  imp-def-named =
+    type: \ImportDeclaration
+    specifiers: [
+      * type: \ImportDefaultSpecifier, local: id \def
+      * type: \ImportSpecifier, imported: id(\a), local: id(\b)
+    ]
+    source: lit './mod'
+
+  imp-ns =
+    type: \ImportDeclaration
+    specifiers: [ { type: \ImportNamespaceSpecifier, local: id \ns } ]
+    source: lit './ns'
+
+  imp-side =
+    type: \ImportDeclaration
+    specifiers: []
+    source: lit './side'
+
+  exp-decl =
+    type: \ExportNamedDeclaration
+    declaration:
+      type: \VariableDeclaration
+      kind: \const
+      declarations: [ { type: \VariableDeclarator, id: id(\x), init: lit(1) } ]
+    specifiers: []
+    source: null
+
+  exp-spec =
+    type: \ExportNamedDeclaration
+    declaration: null
+    specifiers: [ { type: \ExportSpecifier, local: id(\x), exported: id(\y) } ]
+    source: null
+
+  exp-reexport =
+    type: \ExportNamedDeclaration
+    declaration: null
+    specifiers: [ { type: \ExportSpecifier, local: id(\default), exported: id(\foo) } ]
+    source: lit './src'
+
+  exp-def-expr =
+    type: \ExportDefaultDeclaration
+    declaration: lit 42
+
+  exp-def-fn =
+    type: \ExportDefaultDeclaration
+    declaration:
+      type: \FunctionDeclaration
+      id: null
+      params: []
+      body: { type: \BlockStatement, body: [] }
+
+  exp-def-cls =
+    type: \ExportDefaultDeclaration
+    declaration:
+      type: \ClassDeclaration
+      id: null
+      super-class: null
+      body: { type: \ClassBody, body: [] }
+
+  exp-all =
+    type: \ExportAllDeclaration
+    source: lit './all'
+
+  dyn-imp =
+    type: \ImportExpression
+    source: lit './dyn'
+
+  (compile-estree imp-def-named, imp-ns, imp-side, exp-decl, exp-spec, exp-reexport, exp-def-expr, exp-def-fn, exp-def-cls, exp-all, dyn-imp)
+    ..`@equals` "import def, { a as b } from './mod';\nimport * as ns from './ns';\nimport './side';\nexport const x = 1;\nexport {\n    x as y\n};\nexport {\n    default as foo\n} from './src';\nexport default 42;\nexport default function () {\n}\nexport default class {\n}\nexport * from './all';\nimport('./dyn');"
+
+  esl '''
+    (macro dynImport (lambda (src)
+      (return (object "type" "ImportExpression" "source" ((. this compile) src)))))
+    (var m (dynImport "./mod"))
+    '''
+    ..`@equals` "var m = import('./mod');"
+
+test "ES2016-ES2021 operators, ChainExpression, MetaProperty, and BigInt" ->
+  exp-op = { type: \BinaryExpression, operator: '**', left: lit(2), right: lit(3) }
+  nullish-op = { type: \LogicalExpression, operator: '??', left: id(\a), right: id(\b) }
+  assign-exp = { type: \AssignmentExpression, operator: '**=', left: id(\a), right: lit(2) }
+  assign-and = { type: \AssignmentExpression, operator: '&&=', left: id(\a), right: id(\b) }
+  assign-or  = { type: \AssignmentExpression, operator: '||=', left: id(\a), right: id(\b) }
+  assign-nc  = { type: \AssignmentExpression, operator: '??=', left: id(\a), right: id(\b) }
+  new-target = { type: \MetaProperty, meta: id(\new), property: id(\target) }
+  imp-meta   = { type: \MetaProperty, meta: id(\import), property: id(\meta) }
+
+  (compile-estree exp-op, nullish-op, assign-exp, assign-and, assign-or, assign-nc, new-target, imp-meta)
+    ..`@equals` "2 ** 3;\na ?? b;\na **= 2;\na &&= b;\na ||= b;\na ??= b;\nnew.target;\nimport.meta;"
+
+  chain-top =
+    type: \ChainExpression
+    expression:
+      type: \MemberExpression
+      object: id \a
+      property: id \b
+      computed: false
+      optional: true
+
+  bigint-top =
+    type: \Literal
+    value: BigInt '42'
+    bigint: '42'
+
+  (compile-estree chain-top, bigint-top)
+    ..`@equals` "a?.b;\n42n;"
+
+  # Nested inside var via inline macros
+  esl '''
+    (macro ?? (lambda (l r)
+      (return (object "type" "LogicalExpression" "operator" "??" "left" ((. this compile) l) "right" ((. this compile) r)))))
+    (macro optChain (lambda ()
+      (return (object
+        "type" "ChainExpression"
+        "expression" (object
+          "type" "CallExpression"
+          "callee" (object
+            "type" "MemberExpression"
+            "object" (object
+              "type" "MemberExpression"
+              "object" (object "type" "Identifier" "name" "a")
+              "property" (object "type" "Identifier" "name" "b")
+              "computed" false
+              "optional" true)
+            "property" (object "type" "Identifier" "name" "c")
+            "computed" true
+            "optional" true)
+          "arguments" (array (object "type" "Identifier" "name" "d"))
+          "optional" true)))))
+    (macro big (lambda (n)
+      (var s (. n value))
+      (return (object "type" "Literal" "value" (BigInt s) "bigint" s))))
+    (var x (?? a b))
+    (var y (optChain))
+    (var n (big 100))
+    '''
+    ..`@equals` "var x = a ?? b;\nvar y = a?.b?.[c]?.(d);\nvar n = 100n;"
+
+test "this.evaluate works on FunctionExpression and ClassExpression" ->
+  esl '''
+    (macro evalFn (lambda (fnAst)
+      (var fn ((. this evaluate) fnAst))
+      (return ((. this atom) (fn 21)))))
+    (evalFn (lambda (x) (return (* x 2))))
+    '''
+    ..`@equals` "42;"
+
+  esl '''
+    (macro makeCls (lambda ()
+      (return (object
+        "type" "ClassExpression"
+        "id" null
+        "superClass" null
+        "body" (object
+          "type" "ClassBody"
+          "body" (array
+            (object
+              "type" "MethodDefinition"
+              "key" (object "type" "Identifier" "name" "val")
+              "value" (object
+                "type" "FunctionExpression"
+                "id" null
+                "params" (array)
+                "body" (object
+                  "type" "BlockStatement"
+                  "body" (array (object
+                    "type" "ReturnStatement"
+                    "argument" (object "type" "Literal" "value" 99)))))
+              "kind" "method"
+              "computed" false
+              "static" false)))))))
+    (macro evalCls (lambda (clsAst)
+      (var C ((. this evaluate) clsAst))
+      (return ((. this atom) ((. (new C) val))))))
+    (evalCls (makeCls))
+    '''
+    ..`@equals` "99;"
+
+test "esl.InvalidAstError is exported and matches instanceof" ->
+  @equals (typeof esl.InvalidAstError), \function, "InvalidAstError is exported"
+  caught = null
+  try
+    esl "(function (x) (return x))"
+  catch err
+    caught := err
+  @ok (caught instanceof esl.InvalidAstError), "thrown error is instanceof esl.InvalidAstError"
+  @ok (caught instanceof Error), "thrown error is instanceof Error"
+  @equals caught.name, \InvalidAstError, "error name is InvalidAstError"
+  @equals caught.node?type, \FunctionDeclaration, "error attaches offending AST node"
+
+test "ES6+ validator rejects invalid Identifiers and malformed macro AST objects" ->
+  # Invalid Identifier inside ArrowFunctionExpression (param and body)
+  @throws do
+    -> compile-estree { type: \ArrowFunctionExpression, params: [ id 'a.b' ], body: lit(1), expression: true }
+    esl.InvalidAstError
+    "rejects invalid Identifier in ArrowFunctionExpression param"
+
+  @throws do
+    -> compile-estree { type: \ArrowFunctionExpression, params: [ id 'x' ], body: id('a.b'), expression: true }
+    esl.InvalidAstError
+    "rejects invalid Identifier in ArrowFunctionExpression body"
+
+  # Invalid Identifier inside ClassDeclaration (id and method body)
+  @throws do
+    -> compile-estree { type: \ClassDeclaration, id: id('a.b'), super-class: null, body: { type: \ClassBody, body: [] } }
+    esl.InvalidAstError
+    "rejects invalid Identifier in ClassDeclaration id"
+
+  @throws do
+    -> compile-estree do
+      type: \ClassDeclaration
+      id: id \A
+      super-class: null
+      body:
+        type: \ClassBody
+        body: [
+          type: \MethodDefinition
+          key: id \m
+          value:
+            type: \FunctionExpression
+            id: null
+            params: []
+            body: { type: \BlockStatement, body: [ { type: \ExpressionStatement, expression: id 'a.b' } ] }
+          kind: \method
+          computed: false
+          'static': false
+        ]
+    esl.InvalidAstError
+    "rejects invalid Identifier inside ClassDeclaration method body"
+
+  # Invalid Identifier in ObjectExpression non-computed Property.key
+  @throws do
+    -> esl "(object a.b 1)"
+    esl.InvalidAstError
+    "rejects invalid Identifier in ObjectExpression Property.key"
+
+  # Macro returning object missing `type`
+  @throws do
+    -> esl '''
+      (macro bad (lambda () (return (object "foo" 1))))
+      (bad)
+      '''
+    esl.InvalidAstError
+    "rejects macro returning { foo: 1 } without type"
+
+  # Macro returning object with unrecognized `type`
+  @throws do
+    -> esl '''
+      (macro bogus (lambda () (return (object "type" "Bogus"))))
+      (bogus)
+      '''
+    esl.InvalidAstError
+    "rejects macro returning { type: 'Bogus' }"
+
 if not running-in-browser
   test-async "macros can be defined when eslisp is used from the Node REPL" ->
     @plan 2
@@ -1631,13 +2326,12 @@ if not running-in-browser
 
   test-async "macros can be required from eslisp in Node REPL relative to REPL cwd" ->
 
-    { name : dir-name, fd } = tmp.dir-sync!
+    dir-name = mk-tmp-dir!
 
     # Create dummy temporary file
-    module-basename = "#{uuid.v4!}.js"
+    module-basename = "#{crypto.random-UUID!}.js"
     module-path = path.join dir-name, module-basename
-    module-fd = fs.open-sync module-path, \a+
-    fs.write-sync module-fd, '''
+    fs.write-file-sync module-path, '''
       module.exports = function() {
         return this.atom(42)
       }
@@ -1661,7 +2355,7 @@ if not running-in-browser
       ..stderr.pipe concat (.to-string! `@equals` '')
       ..on \close ~>
         @pass "Node.js process exited"
-        e <~ rimraf dir-name
+        e <~ fs.rm dir-name, { +recursive, +force }
         @equals e, null, "Temporary directory removed"
 
   eslc-path = path.join process.cwd!, "bin/eslc"
@@ -1702,8 +2396,22 @@ if not running-in-browser
     @ok (plain.index-of "[ unknown location ]") >= 0, "prints [ unknown location ]"
     @equals (plain.index-of "Internal error"), -1, "does not crash with Internal error"
 
+  test "CLI highlights invalid ES6+ macro output cleanly" ->
+    input = '(macro arrow (lambda (p b) (return (object "type" "ArrowFunctionExpression" "params" (array ((. this compile) p)) "body" ((. this compile) b) "expression" true))))\n  (arrow a.b 1)\n'
+    r = spawn-sync process.exec-path, [ eslc-path ],
+      input    : input
+      encoding : \utf8
+      env      : color-env
+    plain = strip-ansi r.stderr
+    @equals r.stdout, "", "prints no JS to stdout on invalid ES6+ AST"
+    @ok (plain.index-of "[Error]") >= 0, "prints [Error]"
+    @ok (plain.index-of "At line 2, column 9:") >= 0, "reports line 2, column 9"
+    @ok (r.stderr.index-of "  (arrow #{highlight 'a.b'} 1)") >= 0,
+      "highlights invalid identifier inside ES6+ arrow macro"
+    @equals (plain.index-of "Internal error"), -1, "does not crash with Internal error"
+
   test "CLI -s writes source map synchronously and exits 5 on write error" ->
-    { name : root-dir } = tmp.dir-sync!
+    root-dir = mk-tmp-dir!
     try
       input-path = path.join root-dir, "in.esl"
       map-path   = path.join root-dir, "out.map"
@@ -1727,4 +2435,4 @@ if not running-in-browser
       @ok (err-res.stderr.index-of "Error writing to source map output file #bad-path") >= 0,
         "prints map write error to stderr"
     finally
-      rimraf.sync root-dir
+      rm-dir-sync root-dir

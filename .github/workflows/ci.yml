@@ -30,8 +30,6 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
-        env:
-          PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: 'true'
         run: npm install
 
       - name: Build with make
@@ -55,4 +53,4 @@ jobs:
             exit 1
           fi
           echo "Using browser executable: $CHROME_PATH"
-          PUPPETEER_EXECUTABLE_PATH="$CHROME_PATH" npm run test-browser
+          CHROME_PATH="$CHROME_PATH" npm run test-browser

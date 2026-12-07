@@ -3,7 +3,7 @@ esl     = require \./index
 require! <[ fs nopt chalk ]>
 require! \convert-source-map
 
-{ InvalidAstError } = require \esvalid
+{ InvalidAstError } = require \./validate-estree
 
 print-version = ->
   try

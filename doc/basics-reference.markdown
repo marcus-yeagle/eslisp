@@ -66,7 +66,7 @@ those later.)
 
 ## Compilation
 
-<!-- !test program ./bin/eslc | node -e 'var b=require("fs").readFileSync(0);process.stdout.write(b[b.length-1]===10?b.subarray(0,-1):b)' -->
+<!-- !test program ./bin/eslc -->
 
 When you hand your code to the eslisp compiler, it reads the lists and turns
 them into JavaScript code with the following rules:

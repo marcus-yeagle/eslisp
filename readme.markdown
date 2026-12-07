@@ -32,7 +32,7 @@ your own language features, [like this][9].
 
 Here's an example of implementing conditional compilation in eslisp:
 
-<!-- !test program DEBUG=1 ./bin/eslc | node -e 'var b=require("fs").readFileSync(0);process.stdout.write(b[b.length-1]===10?b.subarray(0,-1):b)' -->
+<!-- !test program DEBUG=1 ./bin/eslc -->
 
 <!-- !test in fib -->
 
@@ -108,7 +108,7 @@ Doing it this way has a few advantages:
    in JS without writing it manually every time, because you can't invoke the
    compiler at compile-time.
 
-<!-- !test program ./bin/eslc | node -e 'var b=require("fs").readFileSync(0);process.stdout.write(b[b.length-1]===10?b.subarray(0,-1):b)' -->
+<!-- !test program ./bin/eslc -->
 
 ## Why?
 

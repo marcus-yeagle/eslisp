@@ -35,27 +35,20 @@
   "bugs": "https://github.com/anko/eslisp/issues",
   "license": "ISC",
   "devDependencies": {
-    "anyify": "^1.0.1",
-    "browserify": "^16.2.3",
-    "ecstatic": "^4.1.2",
+    "esbuild": "^0.28.2",
     "livescript": "^1.6.0",
-    "puppeteer": "^2.1.1",
-    "rimraf": "^3.0.2",
-    "source-map": "0.7.4",
-    "tape": "^4.13.2",
-    "tests-ex-markdown": "^3.0.0",
-    "tmp": "0.2.6",
-    "uuid": "^7.0.2"
+    "playwright-core": "^1.65.2",
+    "source-map": "^0.8.0",
+    "txm": "^8.2.0"
   },
   "dependencies": {
-    "chalk": "^3.0.0",
+    "chalk": "^4.1.2",
     "concat-stream": "^2.0.0",
-    "convert-source-map": "^1.7.0",
-    "escodegen": "^1.14.1",
+    "convert-source-map": "^2.0.0",
+    "escodegen": "^2.1.0",
     "esutils": "^2.0.3",
-    "esvalid": "1.1.0",
-    "nopt": "^4.0.3",
-    "prelude-ls": "^1.1.1",
+    "nopt": "^8.1.0",
+    "prelude-ls": "^1.2.1",
     "sexpr-plus": "^7.0.0"
   }
 }

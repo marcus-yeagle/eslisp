@@ -4,6 +4,7 @@ estree-to-js  = require \escodegen .generate
 
 root-macro-table = require \./built-in-macros
 environment = require \./env
+{ InvalidAstError } = require \./validate-estree
 
 to-estree = (root-env, input, options) ->
   input.to-string!
@@ -56,3 +57,4 @@ compile-with-source-map = (input, options={}) ->
 module.exports = compile-once
   ..stateful = make-stateful-compiler
   ..with-source-map = compile-with-source-map
+  ..InvalidAstError = InvalidAstError
