@@ -3,7 +3,7 @@
 # compilation.  Environment objects most importantly store the macro table of a
 # compilation scope.
 
-{ keys, concat-map, unfoldr, map, reverse, fold } = require \prelude-ls
+{ concat-map } = require \prelude-ls
 es-generate = require \escodegen .generate _
 compile = require \./compile
 
@@ -18,23 +18,6 @@ find-macro = (macro-table, name) ->
       find-macro macro-table.parent, name # ask parent
     else return null                      # no parent to ask; fail
   | otherwise => that                     # defined at this level; succeed
-
-flatten-macro-table = (table) ->
-  table
-  |> unfoldr -> [ it, it.parent ] if it # get chain of nested macro tables
-  |> map (.contents)                    # get their contents
-  |> reverse                            # they're backwards, so reverse
-  |> fold (<<<), {}                     # import each from oldest to newest
-  |> -> # wrap as expected
-    parent :
-      contents : it
-      parent : null
-    contents : {}
-
-clone-array = (.slice 0)
-
-find-root = ({parent}:macro-table) -> | parent => find-root that
-                                      | _      => macro-table
 
 class env
 
@@ -104,45 +87,6 @@ class env
     # visible in the outer one.
 
     env @macro-table, { @import-target-macro-tables, @filename }
-
-  derive-flattened : ~>
-
-    # This method creates a derived environment with its macro table
-    # "flattened" to keep a safe local copy of the current compilation
-    # environment.  This preserves lexical scoping.
-
-    # To expand a bit more on that:  This fixes situations where a macro, which
-    # the now-defined macro uses, is redefined later.  The redefinition should
-    # not affect this macro's behaviour, so we have to hold on to a copy of the
-    # environment as it was when we defined this.
-
-    flattened-macro-table = flatten-macro-table @macro-table
-
-    # Use the previously stored macro scope
-    table-to-read-from = flattened-macro-table
-
-    # Import macros both into the outer scope...
-    tables-to-import-into =
-      if @import-target-macro-tables then clone-array that
-      else [ @macro-table ]
-
-    # ... and the current compilation's scope
-    tables-to-import-into
-      ..push flattened-macro-table
-
-    env do
-      table-to-read-from
-      {
-        import-target-macro-tables : tables-to-import-into
-        @filename
-      }
-
-  derive-root : ~>
-    root-table = find-root @macro-table
-    import-targets = (@import-target-macro-tables || [ @macro-table ])
-    env do
-      root-table
-      { import-target-macro-tables : import-targets }
 
   find-macro : (name) ~> find-macro @macro-table, name
 

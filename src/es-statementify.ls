@@ -1,4 +1,4 @@
-# Makes an ESTree AST node into an expression, if it's not one already.
+# Makes an ESTree AST node into a statement, if it's not one already.
 
 { is-expression } = require \esutils .ast
 module.exports = (es-ast-node) ->

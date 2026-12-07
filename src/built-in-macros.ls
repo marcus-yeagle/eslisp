@@ -1,10 +1,6 @@
-{ map, zip, concat-map } = require \prelude-ls
-{ is-expression } = require \esutils .ast
+{ map, zip } = require \prelude-ls
 statementify = require \./es-statementify
-{
-  import-compilerspace-macro
-  multiple-statements
-} = require \./import-macro
+{ import-compilerspace-macro } = require \./import-macro
 Module = require \module
 require! \path
 require! \fs
@@ -63,8 +59,8 @@ update-expression = (operator, {type}) ->
   is-prefix = type is \prefix
   (value) ->
     if &length isnt 1
-      throw Error "Expected `++` expression to get exactly 1 argument but \
-                   got #{&length}"
+      throw Error "Expected `#operator` expression to get exactly 1 argument \
+                   but got #{&length}"
     type : \UpdateExpression
     operator : operator
     prefix : is-prefix
@@ -338,7 +334,7 @@ contents =
           get.apply env, initial
           get.call env, compile last
       | otherwise =>
-        throw Error "dot called with no arguments"
+        throw Error "get called with no arguments"
 
 
   \lambda : function-type \FunctionExpression
@@ -360,7 +356,7 @@ contents =
 
   \throw : (item) ->
     if &length isnt 1
-      throw Error "Expected 1 argument to `throws`; got #{&length}"
+      throw Error "Expected 1 argument to `throw`; got #{&length}"
 
     type : \ThrowStatement
     argument : @compile item
@@ -417,17 +413,29 @@ contents =
     # load it as eslisp code.
 
     compile-file-as-macro = (file-name) ->
+      if typeof fs?read-file-sync isnt \function
+      or typeof Module isnt \function
+      or typeof Module._node-module-paths isnt \function
+      or typeof Module.prototype?_compile isnt \function
+        throw Error "macroRequire is not supported in this environment \
+                     (requires Node.js `fs` and `module`)"
+
+      base-dir =
+        if env.filename then path.dirname (path.resolve env.filename)
+        else process.cwd!
+      resolved-path = path.resolve base-dir, file-name
+
       # Read the file's contents, and if it's an eslisp file, compile it to JS.
-      file-content = fs.read-file-sync file-name, \utf-8
-      if file-name.ends-with '.esl'
-        eslisp-to-js = require "./index"
-        file-content := eslisp-to-js file-content
+      file-content = fs.read-file-sync resolved-path, \utf-8
+      if resolved-path.ends-with \.esl
+        eslisp-to-js = require \./index
+        file-content := eslisp-to-js file-content, { filename : resolved-path }
 
       # Run the file as a new module.
-      new-module = new Module file-name, module
-        ..paths = Module._node-module-paths file-name
-        ..filename = file-name
-      new-module._compile file-content, file-name
+      new-module = new Module resolved-path, module
+        ..paths = Module._node-module-paths (path.dirname resolved-path)
+        ..filename = resolved-path
+      new-module._compile file-content, resolved-path
 
       return new-module.exports
 
@@ -447,8 +455,6 @@ contents =
         throw Error "Cannot load macro from function without name given"
       | otherwise =>
         throw Error "Invalid macro return value #{JSON.stringify macro}"
-
-      env.import-macro name, macro-func
 
     case 2
       [ name, file-name ] = arguments

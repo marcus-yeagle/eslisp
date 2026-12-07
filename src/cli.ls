@@ -1,8 +1,6 @@
 concat  = require \concat-stream
-{ zip } = require \prelude-ls
-spawn   = (require \child_process).spawn
 esl     = require \./index
-require! <[ fs path nopt chalk ]>
+require! <[ fs nopt chalk ]>
 require! \convert-source-map
 
 { InvalidAstError } = require \esvalid
@@ -89,8 +87,8 @@ compile-and-show = (code, filename=null) ->
     if opt-map-out or opt-map-embed
 
       # Receive both code and source map from the compiler.
-      { code, map } = esl.with-source-map code, compiler-opts
-      js-code := code
+      { code : compiled-code, map } = esl.with-source-map code, compiler-opts
+      js-code := compiled-code
       js-map  := map
 
     else
@@ -101,10 +99,11 @@ compile-and-show = (code, filename=null) ->
 
     if opt-map-out
       # Write out the source map to the specified file.
-      fs.write-file that, map, (e) ->
-        if e
-          console.error "Error writing to source map output file #that"
-          process.exit 5
+      try
+        fs.write-file-sync opt-map-out, js-map
+      catch e
+        console.error "Error writing to source map output file #opt-map-out"
+        process.exit 5
     if opt-map-embed
 
       source-map-data-uri-comment = convert-source-map
@@ -127,40 +126,94 @@ string-splice = (string, start, end, inserted-text="") ->
       inserted-text +
       (string.slice end, string.length)
 
+is-finite-number = (x) -> typeof x is \number and is-finite x
+
+line-start-offset = (all-lines, line-num) ->
+  offset = 0
+  for i from 0 til Math.min (line-num - 1), all-lines.length
+    offset += all-lines[i].length + 1
+  offset
+
+print-unknown-location = (problematic-node, message="unknown location") ->
+  stringified-node = JSON.stringify do
+    problematic-node
+    (k, v) -> if k is \loc or k is \location then undefined else v
+  console.error "  #stringified-node"
+  console.error chalk.yellow "  [ #message ]"
+
 # Use the node's location data (if present) to show the lines on which the
 # problem occurred.
 point-at-problem = (input, problematic-node) ->
-  { loc : location } = problematic-node
+  { loc : location } = problematic-node || {}
   switch typeof! location
   | \String =>
-    stringified-node = JSON.stringify do
-      problematic-node
-      (k, v) -> if k is \location then undefined else v
-    console.error "  #stringified-node"
-    console.error chalk.yellow "  [ #location ]"
+    print-unknown-location problematic-node, location
+  | \Undefined, \Null =>
+    print-unknown-location problematic-node
   | \Object =>
     { start, end } = location
-    lines = input
-      .split "\n"
-      .slice (start.line - 1), end.line
-      .join "\n"
+    if not start? or not (is-finite-number start.line) or start.line < 1
+      print-unknown-location problematic-node
+      return
 
-    # Subtract 1 from both offsets because of open-paren that's implicitly
-    # added to the input
-    # inputs.
-    start-offset = start.offset
-    end-offset   = end.offset
+    all-lines = input.split "\n"
+    start-line = start.line
+    end-line =
+      if end? and (is-finite-number end.line) and end.line >= start-line
+        end.line
+      else
+        start-line
 
-    highlighted-part = chalk.black.bg-yellow (lines.slice start-offset, end-offset)
+    base-offset = line-start-offset all-lines, start-line
+
+    has-start-col = (is-finite-number start.column) or (is-finite-number start.offset)
+    start-col =
+      if is-finite-number start.column
+        start.column
+      else if is-finite-number start.offset
+        start.offset - base-offset
+      else
+        0
+
+    valid-end = end? and (not (is-finite-number end.line) or end.line >= start-line)
+    has-end-col = valid-end and is-finite-number end.column
+    end-col = if has-end-col then end.column else null
+
+    # If a span ends at column 0 of a later line (e.g. due to a trailing
+    # newline included by the parser), pull the end back to the end of the
+    # previous line so an unrelated trailing line isn't shown.
+    if has-end-col and end-line > start-line and end-col is 0
+      end-line -= 1
+      prev-line = all-lines[end-line - 1] || ""
+      end-col = (prev-line.replace /\r$/, "").length
+
+    selected-lines = all-lines.slice (start-line - 1), end-line
+    lines = selected-lines.join "\n"
+
+    end-in-lines =
+      if has-end-col
+        (line-start-offset selected-lines, (end-line - start-line + 1)) + end-col
+      else if valid-end and is-finite-number end.offset
+        end.offset - base-offset
+      else
+        lines.length
+
+    start-index = Math.max 0, (Math.min start-col, lines.length)
+    end-index   = Math.max start-index, (Math.min end-in-lines, lines.length)
+
+    highlighted-part = chalk.black.bg-yellow (lines.slice start-index, end-index)
 
     highlighted-lines = string-splice do
       lines
-      start-offset
-      end-offset
+      start-index
+      end-index
       highlighted-part
 
-    console.error "At line #{chalk.green start.line}, \
-                   offset #{chalk.green start-offset}:"
+    if has-start-col
+      console.error "At line #{chalk.green start-line}, \
+                     column #{chalk.green Math.max 0, start-col}:"
+    else
+      console.error "At line #{chalk.green start-line}:"
     console.error "\n#highlighted-lines\n"
 
   | _ => throw Error "Internal error: unexpected location type"

@@ -19,6 +19,6 @@ convert = (tree) ->
   | \list   => list   (tree.content.map convert), tree.location
   | \atom   => atom   tree.content, tree.location
   | \string => string tree.content, tree.location
-  | null    => throw Error "Unexpected type `#that` (of `#tree`)"
+  | otherwise => throw Error "Unexpected type `#that` (of `#tree`)"
 
 module.exports = parse-sexpr >> (.map convert)

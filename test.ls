@@ -9,7 +9,7 @@ consume-map = (map, action) ->>
     # should just be whatever's in `node_modules/source-map/lib/mappings.wasm`.
     SourceMapConsumer.initialize { "lib/mappings.wasm": "mappings.wasm" }
   await SourceMapConsumer.with map, null, action
-{ spawn } = require \child_process
+{ spawn, spawn-sync } = require \child_process
 { unique } = require \prelude-ls
 require! <[ tape fs uuid rimraf path ]>
 concat = require \concat-stream
@@ -25,8 +25,14 @@ test = (name, test-func) ->
     t.end!            # Automatically end tests
 test-async = (name, test-func) ->
   tape name, (t) ->
-    test-func.call t
-    # Don't end automatically
+    result = test-func.call t
+    if typeof result?then is \function
+      result.then do
+        -> t.end!
+        (err) ->
+          t.error (err or new Error "Async test rejected with falsy value: #err")
+          t.end!
+    # Don't end automatically for non-Promise async tests
 
 ##
 ## Basic frame
@@ -132,7 +138,7 @@ test "binary operators work" ->
   #
   #   a <opearator> b <opearator> c;
   #
-  <[ + - * / % + - << >> >>> < <= > >= in instanceof == != === !== & ^ | & || =
+  <[ + - * / % << >> >>> < <= > >= in instanceof == != === !== & ^ | || =
     += -= *= /= %= <<= >>= >>>= &= ^= |= ]> .for-each (o) ~>
     @equals do
       esl "(#o a b c)"
@@ -144,6 +150,17 @@ test "binary operators work" ->
     esl "(seq a b c)"
     "a, b, c;"
     "operator seq works"
+
+test "logical operators work" ->
+  <[ && || ]> .for-each (o) ~>
+    @equals do
+      esl "(#o a b)"
+      "a #o b;"
+      "logical operator #o works with 2 args"
+    @equals do
+      esl "(#o a b c)"
+      "a #o b #o c;"
+      "logical operator #o works with 3 args"
 
 test "unary operators work" ->
   # Operators that have NO space between them an the operand
@@ -191,6 +208,18 @@ test "unary division is invalid" ->
   (-> esl "(/ 2)")
     ..`@throws` Error
 
+test "built-in macro error messages name the right macro" ->
+  (-> esl "(--)")
+    ..`@throws` /`--`/
+  (-> esl "(-- a b)")
+    ..`@throws` /`--`/
+  (-> esl "(get)")
+    ..`@throws` /get called with no arguments/
+  (-> esl "(throw)")
+    ..`@throws` /`throw`/
+  (-> esl "(throw a b)")
+    ..`@throws` /`throw`/
+
 
 ##
 ## Functions
@@ -209,7 +238,7 @@ test "function declaration" ->
     ..`@equals` "function f(x) {\n    return x + 1;\n}"
 
 test "function declaration without name throws error" ->
-  -> esl "(function (x) (return (+ x 1)))"
+  (-> esl "(function (x) (return (+ x 1)))")
     ..`@throws` Error
 
 test "function with no arguments" ->
@@ -887,8 +916,8 @@ test "error thrown by macro is caught with a descriptive message" ->
       else @fail "Code #i did not throw an error (expected it to)"
 
 test "macro constructor called with no arguments is an error" ->
-  -> esl "(macro)"
-   ..`@throws` Error
+  (-> esl "(macro)")
+    ..`@throws` Error
 
 test "macro constructor loading from IIFE can load nothing" ->
   esl """
@@ -986,31 +1015,29 @@ if not running-in-browser
 
     module-name = "test-#{uuid.v4!}"
     dir = "./node_modules/#module-name"
-    fs.mkdir-sync dir
-    fd = fs.open-sync "#dir/index.js" \a+
-    fs.write-sync fd, "module.exports = function() { }"
-
-    fd = fs.open-sync "#dir/package.json" \a+
-    fs.write-sync fd, """
-    {
-      "name": "#module-name",
-      "version": "0.1.0",
-      "description": "test-generated module; safe to delete",
-      "main": "index.js",
-      "dependencies": {
+    try
+      fs.mkdir-sync dir
+      fs.write-file-sync "#dir/index.js", "module.exports = function() { }"
+      fs.write-file-sync "#dir/package.json", """
+      {
+        "name": "#module-name",
+        "version": "0.1.0",
+        "description": "test-generated module; safe to delete",
+        "main": "index.js",
+        "dependencies": {
+        }
       }
-    }
-    """
-
-    # Attempt to require it and use it as a macro
-
-    esl """
-      (macro (object x (require "#module-name")))
-      (x)
       """
-      ..`@equals` ""
 
-    e <- rimraf dir
+      # Attempt to require it and use it as a macro
+
+      esl """
+        (macro (object x (require "#module-name")))
+        (x)
+        """
+        ..`@equals` ""
+    finally
+      rimraf.sync dir
 
   test "macros required from separate modules can access complation env" ->
 
@@ -1244,6 +1271,130 @@ if not running-in-browser
 
     fs.unlink-sync name # clean up
 
+  test "macroRequire 1-arg object import does not clobber undefined or pollute macroTable" ->
+    { name } = tmp.file-sync postfix: \.esl
+    try
+      fs.write-file-sync name, '''
+      (= (. module exports)
+         (object a (lambda () (return '"fromA"))))
+      '''
+      esl """
+        (macro undefined (lambda () (return '"kept")))
+        (macroRequire #{JSON.stringify name})
+        (a)
+        (undefined)
+        """
+        ..`@equals` "'fromA';\n'kept';"
+
+      esl """
+        (macroRequire #{JSON.stringify name})
+        (macro checkKeys (lambda ()
+          (var tbl (. this macroTable parent contents))
+          (var hasOwn (. Object prototype hasOwnProperty))
+          (return (array
+            ((. this atom) ((. hasOwn call) tbl "a"))
+            ((. this atom) ((. hasOwn call) tbl "undefined"))))))
+        (checkKeys)
+        """
+        ..`@equals` "true;\nfalse;"
+    finally
+      fs.unlink-sync name
+
+  test "macroRequire resolves paths relative to env.filename, cwd fallback, and absolute paths" ->
+    { name : root-dir } = tmp.dir-sync!
+    try
+      sub-dir = path.join root-dir, "sub"
+      fs.mkdir-sync sub-dir
+
+      parent-mod = path.join root-dir, "parent-mod.esl"
+      local-mod  = path.join sub-dir, "local-mod.esl"
+      abs-mod    = path.join root-dir, "abs-mod.js"
+      entry-file = path.join sub-dir, "entry.esl"
+
+      fs.write-file-sync parent-mod, '''
+      (= (. module exports) (lambda () (return '"fromParent")))
+      '''
+      fs.write-file-sync local-mod, '''
+      (= (. module exports) (lambda () (return '"fromLocal")))
+      '''
+      fs.write-file-sync abs-mod, '''
+      module.exports = function () { return this.string("fromAbs"); };
+      '''
+
+      rel-code = '''
+      (macroRequire local "./local-mod.esl")
+      (macroRequire par "../parent-mod.esl")
+      (local)
+      (par)
+      '''
+
+      # Absolute options.filename
+      esl rel-code, filename : entry-file
+        ..`@equals` "'fromLocal';\n'fromParent';"
+
+      # Relative options.filename
+      esl rel-code, filename : (path.relative process.cwd!, entry-file)
+        ..`@equals` "'fromLocal';\n'fromParent';"
+
+      # Unnamed compilation falls back to process.cwd()
+      rel-from-cwd = path.relative process.cwd!, parent-mod
+      esl """
+        (macroRequire par #{JSON.stringify rel-from-cwd})
+        (par)
+        """
+        ..`@equals` "'fromParent';"
+
+      # Absolute require path still works when options.filename is in another directory
+      esl """
+        (macroRequire abs #{JSON.stringify abs-mod})
+        (abs)
+        """, filename : entry-file
+        ..`@equals` "'fromAbs';"
+    finally
+      rimraf.sync root-dir
+
+  test "macroRequire propagates filename to nested .esl macros and sets module.paths" ->
+    { name : root-dir } = tmp.dir-sync!
+    try
+      sub-dir = path.join root-dir, "sub"
+      fs.mkdir-sync sub-dir
+
+      fs.write-file-sync (path.join sub-dir, "inner.esl"), '''
+      (= (. module exports) (lambda () (return '"fromInner")))
+      '''
+      fs.write-file-sync (path.join sub-dir, "helper.js"), '''
+      module.exports = function () { return this.string("fromHelper"); };
+      '''
+      fs.write-file-sync (path.join sub-dir, "outer.esl"), '''
+      (macroRequire inner "./inner.esl")
+      (macro helper (require "./helper.js"))
+      (= (. module exports) (lambda ()
+        (return (array ((. this string) (inner)) ((. this string) (helper))))))
+      '''
+      fs.write-file-sync (path.join sub-dir, "paths.js"), '''
+      module.exports = function () { return this.string(module.paths[0]); };
+      '''
+
+      entry-file = path.join root-dir, "entry.esl"
+
+      esl '''
+        (macroRequire outer "./sub/outer.esl")
+        (outer)
+        ''', filename : entry-file
+        ..`@equals` "'fromInner';\n'fromHelper';"
+
+      paths-out = esl '''
+        (macroRequire getPath "./sub/paths.js")
+        (getPath)
+        ''', filename : entry-file
+      (eval paths-out) `@equals` (path.join (path.resolve sub-dir), "node_modules")
+    finally
+      rimraf.sync root-dir
+else
+  test "macroRequire throws clear error in browser environment" ->
+    (-> esl '(macroRequire "./x.esl")')
+      ..`@throws` /macroRequire is not supported in this environment/
+
 test "multiple invocations of the compiler are separate" ->
   esl "(macro what (lambda () (return 'hi)))"
   esl "(what)"
@@ -1296,7 +1447,7 @@ test "multiple transform-macros are applied in order" ->
 ## Source maps
 ##
 
-test-async "identifier source map" ->
+test-async "identifier source map" ->>
   { code, map } = esl.with-source-map "x" filename : "test.esl"
 
   code `@equals` "x;"
@@ -1306,14 +1457,13 @@ test-async "identifier source map" ->
     ..sources.length `@equals` 1
     ..sources-content.length `@equals` 1
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 0
       ..name `@equals` \x
-  @end!
 
-test-async "identifier source map (with leading spaces)" ->
+test-async "identifier source map (with leading spaces)" ->>
   { code, map } = esl.with-source-map "   x" filename : "test.esl"
 
   code `@equals` "x;"
@@ -1323,15 +1473,14 @@ test-async "identifier source map (with leading spaces)" ->
     ..sources.length `@equals` 1
     ..sources-content.length `@equals` 1
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 3
       ..name `@equals` \x
-  @end!
 
 
-test-async "boolean literal source map" ->
+test-async "boolean literal source map" ->>
 
   { code, map } = esl.with-source-map "true" filename : "test.esl"
 
@@ -1342,14 +1491,13 @@ test-async "boolean literal source map" ->
     ..sources.length `@equals` 1
     ..sources-content.length `@equals` 1
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 0
       @not-ok ..name
-  @end!
 
-test-async "number literal source map" ->
+test-async "number literal source map" ->>
 
   { code, map } = esl.with-source-map "42" filename : "test.esl"
 
@@ -1360,14 +1508,13 @@ test-async "number literal source map" ->
     ..sources.length `@equals` 1
     ..sources-content.length `@equals` 1
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 0
       @not-ok ..name
-  @end!
 
-test-async "string literal source map" ->
+test-async "string literal source map" ->>
 
   { code, map } = esl.with-source-map '"hello"' filename : "test.esl"
 
@@ -1378,14 +1525,13 @@ test-async "string literal source map" ->
     ..sources.length `@equals` 1
     ..sources-content.length `@equals` 1
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 0
       @not-ok ..name
-  @end!
 
-test-async "call expression source map" ->
+test-async "call expression source map" ->>
 
   { code, map } = esl.with-source-map '(f a b)' filename : "test.esl"
 
@@ -1397,7 +1543,7 @@ test-async "call expression source map" ->
     ..sources-content.length `@equals` 1
     ..names `@deep-equals` <[ f a b ]>
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 1
@@ -1410,9 +1556,8 @@ test-async "call expression source map" ->
       ..line `@equals` 1
       ..column `@equals` 5
       ..name `@equals` \b
-  @end!
 
-test-async "macro return source map" ->
+test-async "macro return source map" ->>
 
   { code, map } = esl.with-source-map '(+ a b)' filename : "test.esl"
 
@@ -1424,7 +1569,7 @@ test-async "macro return source map" ->
     ..sources-content.length `@equals` 1
     ..names `@deep-equals` <[ a b ]>
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 1
       ..column `@equals` 3
@@ -1437,9 +1582,8 @@ test-async "macro return source map" ->
       ..line `@equals` 1
       ..column `@equals` 5
       ..name `@equals` \b
-  @end!
 
-test-async "macro return source map (across multiple lines)" ->
+test-async "macro return source map (across multiple lines)" ->>
 
   { code, map } = esl.with-source-map '(+\na\nb)' filename : "test.esl"
 
@@ -1451,7 +1595,7 @@ test-async "macro return source map (across multiple lines)" ->
     ..sources-content.length `@equals` 1
     ..names `@deep-equals` <[ a b ]>
 
-  consume-map map, ~>> it
+  await consume-map map, ~> it
     ..original-position-for line : 1 column : 0
       ..line `@equals` 2
       ..column `@equals` 0
@@ -1464,7 +1608,6 @@ test-async "macro return source map (across multiple lines)" ->
       ..line `@equals` 3
       ..column `@equals` 0
       ..name `@equals` \b
-  @end!
 
 if not running-in-browser
   test-async "macros can be defined when eslisp is used from the Node REPL" ->
@@ -1520,3 +1663,68 @@ if not running-in-browser
         @pass "Node.js process exited"
         e <~ rimraf dir-name
         @equals e, null, "Temporary directory removed"
+
+  eslc-path = path.join process.cwd!, "bin/eslc"
+  color-env = Object.assign {}, process.env, { FORCE_COLOR : "1" }
+  delete color-env.NO_COLOR
+  highlight = (s) -> "\x1b[30m\x1b[43m#s\x1b[49m\x1b[39m"
+  strip-ansi = (s) -> s.replace /\x1b\[[0-9;]*m/g, ""
+
+  test "CLI highlights InvalidAstError accurately on line > 1" ->
+    r = spawn-sync process.exec-path, [ eslc-path ],
+      input    : "(+ 1 2)\n  (console.log \"hi\")\n"
+      encoding : \utf8
+      env      : color-env
+    @ok ((strip-ansi r.stderr).index-of "At line 2, column 3:") >= 0,
+      "reports line 2, column 3"
+    @ok (r.stderr.index-of "  (#{highlight 'console.log'} \"hi\")") >= 0,
+      "highlights exact identifier on line 2"
+
+  test "CLI highlights multi-line InvalidAstError without pulling trailing line" ->
+    r = spawn-sync process.exec-path, [ eslc-path ],
+      input    : "(+ 1 2)\n  ((var x 1)\n   2)\n(ok)\n"
+      encoding : \utf8
+      env      : color-env
+    @ok ((strip-ansi r.stderr).index-of "At line 2, column 2:") >= 0,
+      "reports line 2, column 2"
+    @ok (r.stderr.index-of "  #{highlight '((var x 1)'}\n#{highlight '   2)'}") >= 0,
+      "highlights exact multi-line span across lines 2-3"
+    @equals (r.stderr.index-of "(ok)"), -1,
+      "does not pull in following line"
+
+  test "CLI handles InvalidAstError without loc cleanly" ->
+    r = spawn-sync process.exec-path, [ eslc-path ],
+      input    : "(function 123 (x) (return x))\n"
+      encoding : \utf8
+      env      : color-env
+    plain = strip-ansi r.stderr
+    @ok (plain.index-of "[Error]") >= 0, "prints [Error]"
+    @ok (plain.index-of "[ unknown location ]") >= 0, "prints [ unknown location ]"
+    @equals (plain.index-of "Internal error"), -1, "does not crash with Internal error"
+
+  test "CLI -s writes source map synchronously and exits 5 on write error" ->
+    { name : root-dir } = tmp.dir-sync!
+    try
+      input-path = path.join root-dir, "in.esl"
+      map-path   = path.join root-dir, "out.map"
+      bad-path   = path.join root-dir, "missing-dir", "out.map"
+      fs.write-file-sync input-path, "(+ a b)\n"
+
+      ok-res = spawn-sync process.exec-path, [ eslc-path, "-s", map-path, input-path ],
+        encoding : \utf8
+      @equals ok-res.status, 0, "exits 0 on valid map path"
+      @equals ok-res.stdout, "a + b;\n", "prints compiled JS to stdout"
+      @ok (fs.exists-sync map-path), "map file exists immediately after exit"
+      parsed-map = JSON.parse (fs.read-file-sync map-path, \utf8)
+      @equals parsed-map.version, 3, "writes v3 source map"
+      @equals parsed-map.sources.length, 1, "includes source entry"
+      @equals parsed-map.sources-content.length, 1, "includes sourcesContent"
+
+      err-res = spawn-sync process.exec-path, [ eslc-path, "-s", bad-path, input-path ],
+        encoding : \utf8
+      @equals err-res.status, 5, "exits 5 on map write error"
+      @equals err-res.stdout, "", "emits no JS to stdout on write failure"
+      @ok (err-res.stderr.index-of "Error writing to source map output file #bad-path") >= 0,
+        "prints map write error to stderr"
+    finally
+      rimraf.sync root-dir
